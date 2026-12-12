@@ -21,7 +21,8 @@ import {
   type PluginWorkbenchContext,
   type PluginAiRecommendationHostUpdate,
 } from "@/lib/plugins/pluginHostBridge";
-import { getCachedPluginUiHtml, getOrLoadPluginUiHtml, pluginUiAssetBaseUrl } from "@/lib/plugins/pluginUiHtmlCache";
+import { getCachedPluginUiHtml, getOrLoadPluginUiHtml, getSandboxDocument, invalidatePluginUiHtml, pluginUiAssetBaseUrl, type PluginUiHtml } from "@/lib/plugins/pluginUiHtmlCache";
+import { declaresAnyObservationPermission } from "@/lib/plugins/pluginObservation";
 import { isPluginGraphicsEngineEnabled } from "@/lib/plugins/pluginGraphicsEngine";
 import { beginFloatingWindowDrag, closeFloatingWindows, endFloatingWindowDrag, openFloatingWindow, setFloatingWindowSize } from "@/lib/plugins/pluginFloatingWindow";
 import { isFloatingPluginWindow } from "@/lib/app/windowContext";
@@ -32,10 +33,13 @@ import { downloadPluginFile, cancelPluginDownload } from "@/lib/plugins/pluginFi
 import type { InstalledPlugin, PluginUiContribution } from "@/types/database";
 import { useI18n } from "vue-i18n";
 import { useTheme } from "@/composables/useTheme";
+import { uuid } from "@/lib/common/utils";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { createPluginAiCompletion, type PluginAiConfirmDecision, type PluginAiPromptPreview } from "@/lib/plugins/pluginAiCompletion";
 import { useQueryStore } from "@/stores/queryStore";
+import { resolveExternalSqlFileTarget, unassociatedExternalSqlFileTarget } from "@/lib/sql/externalSqlFileTarget";
+import { externalSqlEditorMaxBytes, isSqlOrScriptFilePath } from "@/lib/sql/sqlFileOpen";
 import { OPEN_PLUGIN_AI_CONVERSATION } from "@/lib/ai/aiPluginConversation";
 import { PLUGIN_CONNECTION_EDITOR } from "@/lib/connection/pluginConnectionEdit";
 
@@ -65,6 +69,25 @@ const settingsStore = useSettingsStore();
 const urlDialog = ref<InstanceType<typeof PluginOpenUrlDialog>>();
 const openAiConversation = inject(OPEN_PLUGIN_AI_CONVERSATION, undefined);
 const connectionEditor = inject(PLUGIN_CONNECTION_EDITOR, undefined);
+// Folder grants are owned by one sandbox generation of this workbench: the
+// host tags every directory handle with the current session id, so closing a
+// workbench or rebuilding the iframe releases only that generation's grants
+// while sibling workbenches of the same plugin keep theirs.
+let folderSessionId = uuid();
+let folderSessionPluginId = props.plugin.manifest.id;
+let folderSessionActive = false;
+
+/** Releases the folder grants opened by the current sandbox generation. */
+function retireFolderSession() {
+  if (!folderSessionActive) return;
+  folderSessionActive = false;
+  if (!isTauriRuntime()) return;
+  const pluginId = folderSessionPluginId;
+  const sessionId = folderSessionId;
+  void tauriFileApi()
+    .then(({ closePluginSessionFolders }) => closePluginSessionFolders(pluginId, sessionId))
+    .catch(() => undefined);
+}
 // Per-plugin grant for `script-src 'unsafe-eval'`; flipping it rebuilds the
 // sandbox document (and must not reuse a doc cached under the other setting).
 const graphicsEngineEnabled = computed(() => isPluginGraphicsEngineEnabled(settingsStore.editorSettings.pluginGraphicsEngineIds, props.plugin.manifest.id));
@@ -162,6 +185,13 @@ const frameReady = ref(false);
 const error = ref("");
 let bridge: PluginHostBridge | undefined;
 let unsubscribeEvents: (() => void) | undefined;
+let unsubscribeObservationEvents: (() => void) | undefined;
+// Host observation interest is registered per workbench mount, because the
+// shell's Tauri bridges stay subscribed for the whole process and therefore
+// cannot tell the Rust bus whether anyone is watching. Two tabs of one plugin
+// hold two owners and are refcounted independently.
+const observationOwnerId = `plugin-workbench:${props.plugin.manifest.id}:${Math.random().toString(36).slice(2)}`;
+let observationInterestRegistered = false;
 let disposed = false;
 let loadGeneration = 0;
 // Boot timing (§8.3 loading lifecycle): one console.debug line per iframe load
@@ -210,6 +240,28 @@ function parseHandleId(handleId: string): { source: "tauri" | "web"; rawId: stri
  *  into specs that mock the whole backend layer. */
 async function tauriFileApi() {
   return import("@/lib/backend/tauri");
+}
+
+/**
+ * Opens a granted folder entry outside the plugin: SQL/script files become
+ * editor tabs (same resolution as opening a file from the OS), everything
+ * else goes to the system default handler.
+ *
+ * The SQL routing lives here on purpose: the plugin bridge stays a generic
+ * file API that answers with void, while the host decides how a resolved path
+ * is presented in this app. The resolved absolute path never crosses back into
+ * the plugin sandbox.
+ */
+async function openFolderEntryFromPlugin(pluginId: string, folderHandleId: string, relativePath: string, target: "app" | "system"): Promise<void> {
+  const fileApi = await tauriFileApi();
+  const path = await fileApi.resolvePluginLocalFolderEntry(pluginId, folderHandleId, relativePath);
+  if (target === "system" || !isSqlOrScriptFilePath(path)) {
+    await fileApi.openPathWithDefaultApp(path);
+    return;
+  }
+  const snapshot = await fileApi.readExternalSqlFileSnapshot(path, externalSqlEditorMaxBytes(settingsStore.editorSettings.externalSqlEditorMaxMb), "auto");
+  const destination = resolveExternalSqlFileTarget(path, (savedConnectionId) => !!useConnectionStore().getConfig(savedConnectionId), unassociatedExternalSqlFileTarget());
+  useQueryStore().openExternalSqlFile(destination.connectionId, destination.database, path, snapshot.content, snapshot.version, destination.catalog, destination.schema, undefined, snapshot.encoding);
 }
 
 // OS drops are the one flow where the renderer still names a path: the native
@@ -551,6 +603,9 @@ function createBridge() {
       invoke: api.invokePlugin,
       notify: api.notifyPlugin,
       sendBinary: api.sendPluginBinary,
+      // Desktop-only for now (web SSE delivery is a follow-up), so the bridge
+      // advertises `observations` only when this entry exists.
+      ...(isTauriRuntime() ? { subscribeHostObservations: api.subscribeHostObservations } : {}),
       readAsset: api.readPluginUiAsset,
       openAiConversation,
       connectionEditor,
@@ -712,6 +767,19 @@ function createBridge() {
       writeFileChunk: (pluginId, handleId, offset, bytes) => writePluginFileChunkById(pluginId, handleId, offset, bytes),
       finishFileSave: (pluginId, handleId) => finishPluginFileSave(pluginId, handleId),
       closeFileHandle: (pluginId, handleId) => closePluginFileHandleById(pluginId, handleId),
+      // Folder-handle API: extends the file-handle model with a directory grant
+      // that stays silent for the session so plugins can auto-save and export
+      // alongside .erm files without re-prompting. Desktop-only (Tauri dialogs).
+      pickFolder: isTauriRuntime() ? (pluginId, options) => tauriFileApi().then(({ pickPluginLocalFolder }) => pickPluginLocalFolder(pluginId, folderSessionId, options?.readOnly, options?.defaultRef)) : undefined,
+      folderList: isTauriRuntime() ? (pluginId, folderHandleId, options) => tauriFileApi().then(({ listPluginLocalFolder }) => listPluginLocalFolder(pluginId, folderHandleId, options)) : undefined,
+      folderReadText: isTauriRuntime() ? (pluginId, folderHandleId, relativePath) => tauriFileApi().then(({ readPluginLocalFolderText }) => readPluginLocalFolderText(pluginId, folderHandleId, relativePath)) : undefined,
+      folderReadBinary: isTauriRuntime() ? (pluginId, folderHandleId, relativePath) => tauriFileApi().then(({ readPluginLocalFolderBinary }) => readPluginLocalFolderBinary(pluginId, folderHandleId, relativePath)) : undefined,
+      openFolderFile: isTauriRuntime() ? (pluginId, folderHandleId, relativePath, target) => openFolderEntryFromPlugin(pluginId, folderHandleId, relativePath, target) : undefined,
+      folderWriteText: isTauriRuntime() ? (pluginId, folderHandleId, relativePath, content, options) => tauriFileApi().then(({ writePluginLocalFolderText }) => writePluginLocalFolderText(pluginId, folderHandleId, relativePath, content, options?.create)) : undefined,
+      folderWriteBinary: isTauriRuntime() ? (pluginId, folderHandleId, relativePath, dataBase64, options) => tauriFileApi().then(({ writePluginLocalFolderBinary }) => writePluginLocalFolderBinary(pluginId, folderHandleId, relativePath, dataBase64, options?.create, options?.offset)) : undefined,
+      closeFolderHandle: isTauriRuntime() ? (pluginId, folderHandleId) => tauriFileApi().then(({ closePluginLocalFolder }) => closePluginLocalFolder(pluginId, folderHandleId)) : undefined,
+      recentFolders: isTauriRuntime() ? (pluginId) => tauriFileApi().then(({ recentPluginLocalFolders }) => recentPluginLocalFolders(pluginId)) : undefined,
+      openFolderRef: isTauriRuntime() ? (pluginId, reference) => tauriFileApi().then(({ openPluginLocalFolderByRef }) => openPluginLocalFolderByRef(pluginId, reference, folderSessionId)) : undefined,
       // OS drops (with folder expansion) are a desktop-host capability; the
       // bridge advertises it to plugins through capabilities.fileTransfer.
       receiveOsDrops: isTauriRuntime(),
@@ -791,6 +859,13 @@ async function savePluginFile(request: PluginSaveFileRequest, data: Uint8Array):
 
 async function loadWorkbench() {
   const generation = ++loadGeneration;
+  // A rebuild resets the iframe and may swap the plugin this component serves:
+  // retire the previous generation's folder grants before the new document
+  // opens its own, otherwise they would outlive their owner.
+  retireFolderSession();
+  folderSessionPluginId = props.plugin.manifest.id;
+  folderSessionId = uuid();
+  folderSessionActive = true;
   // An identity rebuild swaps the plugin this component serves; retire the
   // previous plugin's handles first or they would outlive their owner.
   disposeLocalFileHandles();
@@ -805,7 +880,7 @@ async function loadWorkbench() {
   try {
     if (!props.plugin.compatibility.compatible) throw new Error((props.plugin.compatibility.errors || []).join("; ") || t("pluginPlatform.pluginIncompatible"));
     // The read/decode/inline pipeline over a multi-megabyte ui build dominates
-    // workbench open time; cache the inlined html per plugin id+version so
+    // workbench open time; cache the processed ui per plugin id+version so
     // reopening panels (new dock entries, workbench reloads) skips it. Theme
     // is applied per load via the sandbox document, so the cache never pins a
     // stale appearance. getOrLoadPluginUiHtml coalesces with an in-flight
@@ -817,20 +892,30 @@ async function loadWorkbench() {
       cachedHtml = await getOrLoadPluginUiHtml(htmlCacheKey, props.plugin.manifest.id);
       if (disposed || generation !== loadGeneration) return;
     }
-    const { html, entryDirectory } = cachedHtml;
-    // The final sandbox document is cached alongside the html: generating it
-    // re-runs megabyte-scale string surgery on every boot.
+    // The final sandbox document is cached in place of the inlined html:
+    // generating it re-runs megabyte-scale string surgery on every boot, and
+    // keeping both would hold two copies of a tens-of-MB string per plugin.
     const allowUnsafeEval = graphicsEngineEnabled.value;
-    if (!cachedHtml.sandboxDoc || cachedHtml.sandboxDoc.allowUnsafeEval !== allowUnsafeEval) {
-      cachedHtml.sandboxDoc = {
-        allowUnsafeEval,
-        doc: pluginSandboxDocument(html, props.plugin.manifest.permissions, currentBridgeTheme(), {
-          baseUrl: pluginUiAssetBaseUrl(props.plugin.manifest.id, entryDirectory),
+    const sandboxDocumentOf = (entry: PluginUiHtml) =>
+      getSandboxDocument(entry, allowUnsafeEval, (html) =>
+        pluginSandboxDocument(html, props.plugin.manifest.permissions, currentBridgeTheme(), {
+          baseUrl: pluginUiAssetBaseUrl(props.plugin.manifest.id, entry.entryDirectory),
           allowUnsafeEval,
         }),
-      };
+      );
+    let sandboxDoc = sandboxDocumentOf(cachedHtml);
+    if (sandboxDoc === undefined) {
+      // The unsafe-eval grant flipped after the html was released, so the cached
+      // document carries the wrong CSP. Re-read the build instead of keeping the
+      // html resident for a setting that rarely changes.
+      invalidatePluginUiHtml(htmlCacheKey);
+      bootCacheHit = false;
+      cachedHtml = await getOrLoadPluginUiHtml(htmlCacheKey, props.plugin.manifest.id);
+      if (disposed || generation !== loadGeneration) return;
+      sandboxDoc = sandboxDocumentOf(cachedHtml);
+      if (sandboxDoc === undefined) throw new Error(`Plugin ui document for ${htmlCacheKey} is unavailable`);
     }
-    source.value = cachedHtml.sandboxDoc.doc;
+    source.value = sandboxDoc;
     await nextTick();
     if (disposed || generation !== loadGeneration) return;
     createBridge();
@@ -876,11 +961,37 @@ onMounted(async () => {
     (event) => bridge?.forwardEvent(event),
     (event) => bridge?.forwardBinary(event),
   );
+  // Only a plugin that declared `host.observe:*` can receive observations, so
+  // anything else skips both the interest registration and the event
+  // subscription: an unobserved workbench must not keep the host building
+  // payloads.
+  const observesHostEvents = isTauriRuntime() && declaresAnyObservationPermission(props.plugin.manifest.permissions);
+  let unsubscribeObservations: (() => void) | undefined;
+  if (observesHostEvents) {
+    try {
+      await api.setPluginObservationInterest(observationOwnerId, props.plugin.manifest.id);
+      observationInterestRegistered = true;
+    } catch (interestError) {
+      // Observation is additive: a registration failure must not break the
+      // workbench, it only silences the observation stream for this tab.
+      console.error("[DBX][plugin-workbench:observation-interest]", interestError);
+    }
+    unsubscribeObservations = await api.subscribeHostObservations(
+      (event) => bridge?.forwardObservation(event),
+      (gap) => bridge?.forwardObservationGap(gap),
+    );
+  }
   if (disposed) {
     unsubscribe();
+    unsubscribeObservations?.();
+    if (observationInterestRegistered) {
+      observationInterestRegistered = false;
+      void api.clearPluginObservationInterest(observationOwnerId).catch(() => undefined);
+    }
     return;
   }
   unsubscribeEvents = unsubscribe;
+  unsubscribeObservationEvents = unsubscribeObservations;
   await loadWorkbench();
 });
 
@@ -931,10 +1042,18 @@ onBeforeUnmount(() => {
   void bridge?.requestWorkbenchClose(0).catch(() => undefined);
   bridge?.dispose();
   bridge = undefined;
+  // Folder grants created by this sandbox generation are released here; grants
+  // opened by other workbenches of the same plugin stay valid.
+  retireFolderSession();
   window.removeEventListener("message", onMessage);
   document.removeEventListener("dbx:tauri-file-drop", onHostFileDrop);
   disposeLocalFileHandles();
   unsubscribeEvents?.();
+  unsubscribeObservationEvents?.();
+  if (observationInterestRegistered) {
+    observationInterestRegistered = false;
+    void api.clearPluginObservationInterest(observationOwnerId).catch(() => undefined);
+  }
 });
 </script>
 
@@ -953,8 +1072,14 @@ onBeforeUnmount(() => {
       <!-- `allow` delegates fullscreen into the sandboxed frame: without the
            Permissions-Policy entry, requestFullscreen() rejects there no matter
            which sandbox tokens are set (the legacy `allow-fullscreen` sandbox
-           flag was removed from the platform and logs an error when present). -->
-      <iframe ref="iframe" :title="title" :srcdoc="source" sandbox="allow-scripts" allow="clipboard-write; fullscreen" referrerpolicy="no-referrer" class="size-full border-0 bg-transparent" @load="onFrameLoad" />
+           flag was removed from the platform and logs an error when present).
+           `allow-forms` restores `submit` event dispatch for `<form>` elements:
+           without it the browser drops the submission before firing `submit`, so
+           a plugin whose primary action is `<button type="submit">` looks dead
+           with no error (t8y2/dbx#15935). The sandbox document pins CSP
+           `form-action 'none'`, so navigating submissions stay blocked while
+           `submit` handlers (with `preventDefault()`) still run. -->
+      <iframe ref="iframe" :title="title" :srcdoc="source" sandbox="allow-scripts allow-forms" allow="clipboard-write; fullscreen" referrerpolicy="no-referrer" class="size-full border-0 bg-transparent" @load="onFrameLoad" />
       <!-- Cover until the frame has actually painted: the iframe stays mounted
            underneath so its load event can fire (v-else on the overlay would
            deadlock), it just isn't visible yet. Fully opaque so the covered

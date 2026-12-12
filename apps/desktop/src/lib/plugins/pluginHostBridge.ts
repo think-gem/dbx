@@ -14,6 +14,8 @@ import { PLUGIN_CONNECTIONS_CAPABILITY, PLUGIN_CONNECTIONS_READ_PERMISSION, PLUG
 import { requirePluginConnectionEditFields } from "@/lib/connection/pluginConnectionEdit";
 import { floatingWindowLabel } from "@/lib/app/windowContext";
 import { parseFloatingWindowRequest, type FloatingRect, type OpenFloatingWindowRequest, type OpenFloatingWindowResult } from "@/lib/plugins/pluginFloatingWindow";
+import { declaresAnyObservationPermission, pluginObservationPermission } from "./pluginObservation";
+import type { PluginHostObservationEvent, PluginHostObservationGap } from "@/types/pluginObservation";
 
 const PLUGIN_MESSAGE_SOURCE = "dbx-plugin";
 const HOST_MESSAGE_SOURCE = "dbx-host";
@@ -133,6 +135,16 @@ export interface PluginFileHandleMeta {
   contentType: string;
   /** Only for files expanded out of a dropped folder: '/'-separated path relative to the dropped folder root, so the plugin can rebuild the dragged tree. */
   relativePath?: string;
+}
+
+/** One entry inside a granted directory handle (returned by pickFolder). */
+export interface FolderEntry {
+  name: string;
+  /** '/'-separated path relative to the folder root. */
+  relativePath: string;
+  kind: "file" | "directory";
+  size?: number;
+  modifiedAt?: number;
 }
 
 export interface PluginDragPosition {
@@ -314,8 +326,36 @@ export interface PluginHostBridgeApi {
   finishFileSave?(pluginId: string, handleId: string): Promise<void>;
   /** Close any file handle, discarding unsaved state. */
   closeFileHandle?(pluginId: string, handleId: string): Promise<void>;
+  /** Native folder-picker dialog; resolves a directory handle the plugin can later enumerate/read/write silently. Null means the user cancelled. `defaultRef` starts the dialog in a recent grant. */
+  pickFolder?(pluginId: string, options?: { readOnly?: boolean; defaultRef?: string }): Promise<{ folderHandleId: string; name: string; id?: string; label: string } | null>;
+  /** Recursively list entries under a granted folder handle, optionally filtering by extension. */
+  folderList?(pluginId: string, folderHandleId: string, options?: { subPath?: string; extensions?: string[] }): Promise<{ entries: FolderEntry[]; truncated: boolean }>;
+  /** Read a file inside a granted folder handle as UTF-8 text. */
+  folderReadText?(pluginId: string, folderHandleId: string, relativePath: string): Promise<string>;
+  /** Read raw base64 bytes (images) inside a granted folder handle. */
+  folderReadBinary?(pluginId: string, folderHandleId: string, relativePath: string): Promise<string>;
+  /** Open a granted folder entry outside the plugin: SQL as an editor tab ("app") or any file with the OS default handler ("system"). */
+  openFolderFile?(pluginId: string, folderHandleId: string, relativePath: string, target: "app" | "system"): Promise<void>;
+  /** Write a UTF-8 text file inside a granted folder handle; parent dirs created. Returns on success; absolute paths never leave the sandbox. */
+  folderWriteText?(pluginId: string, folderHandleId: string, relativePath: string, content: string, options?: { create?: boolean }): Promise<void>;
+  /**
+   * Write raw base64 bytes (PNG/XLSX) inside a granted folder handle.
+   * Each request is capped at 8 MiB of base64 (`MAX_BRIDGE_BINARY_BYTES`, ~6 MiB
+   * of file bytes) and larger payloads are rejected here, before the IPC call.
+   * `offset` enables chunked appends: `offset: 0` truncates first, later chunks
+   * append; without `offset` the whole file is replaced atomically.
+   */
+  folderWriteBinary?(pluginId: string, folderHandleId: string, relativePath: string, dataBase64: string, options?: { create?: boolean; offset?: number }): Promise<void>;
+  /** Close a directory handle, releasing the grant. */
+  closeFolderHandle?(pluginId: string, folderHandleId: string): Promise<void>;
+  /** Recently granted project folders as opaque ids plus a masked display label; absolute paths never reach the plugin. Entries flagged `needsConfirmation` require a fresh `pickFolder({ defaultRef: id })`. */
+  recentFolders?(pluginId: string): Promise<Array<{ id: string; name: string; label: string; needsConfirmation?: boolean }>>;
+  /** Reopen a folder granted earlier by its opaque id without a dialog; ids this plugin never received are rejected. Rejects with `grant_needs_confirmation` when the directory identity changed. */
+  openFolderRef?(pluginId: string, reference: string): Promise<{ folderHandleId: string; name: string; id?: string; label: string } | null>;
   /** Whether this host receives OS file drops on the plugin's behalf (desktop only). */
   receiveOsDrops?: boolean;
+  /** Whether this host can subscribe to host observation events; presence gates the `observations` capability. */
+  subscribeHostObservations?(onEvent: (event: PluginHostObservationEvent) => void, onGap?: (gap: PluginHostObservationGap) => void): Promise<() => void> | (() => void);
   /** Persistent per-plugin key-value storage for sandboxed UIs; resolves null when the key is unset. */
   storageGet?(pluginId: string, key: string): Promise<unknown>;
   storageSet?(pluginId: string, key: string, value: unknown): Promise<void>;
@@ -550,9 +590,21 @@ export class PluginHostBridge {
           // OS drops (and their folder expansion) are desktop-only.
           drop: !!this.api.receiveOsDrops,
           folderExpansion: !!this.api.receiveOsDrops,
+          // Folder-handle API: desktop-only (native folder picker), mirrors
+          // the file-handle model with a workbench-session grant.
+          folder: !!this.api.pickFolder && !!this.api.folderList && !!this.api.folderReadText && !!this.api.folderWriteText,
+          folderBinary: !!this.api.folderWriteBinary,
+          // Offset-based chunked writes, so large exports no longer need a save dialog.
+          folderBinaryChunkedWrite: !!this.api.folderWriteBinary,
+          folderBinaryRead: !!this.api.folderReadBinary,
+          folderOpen: !!this.api.openFolderFile,
         },
         [PLUGIN_CONNECTIONS_CAPABILITY]: !!this.api.listConnections || !!this.api.listAllConnections,
         [PLUGIN_CONNECTION_EDIT_CAPABILITY]: !!this.api.connectionEditor && this.hasPermission(PLUGIN_CONNECTION_EDIT_PERMISSION),
+        // Host observation bus: advertised only to a plugin that declared a
+        // host.observe:* permission on a host that can subscribe; each event is
+        // still filtered by the matching permission in forwardObservation.
+        observations: !!this.api.subscribeHostObservations && declaresAnyObservationPermission(this.plugin.manifest.permissions),
       },
       context: snapshotPluginWorkbenchContext(this.context),
     });
@@ -626,6 +678,45 @@ export class PluginHostBridge {
     target.postMessage({ source: HOST_MESSAGE_SOURCE, version: BRIDGE_VERSION, type: "binary", channel: event.channel, data: buffer }, "*", [buffer]);
   }
 
+  /**
+   * Forward one host observation event when the workbench plugin declared the
+   * matching `host.observe:*` permission. Unknown kinds are dropped (fail
+   * closed) so a future kind without a mapping cannot leak through.
+   */
+  forwardObservation(event: PluginHostObservationEvent): void {
+    const permission = pluginObservationPermission(event.kind);
+    if (!permission || !this.hasPermission(permission)) return;
+    this.post({
+      source: HOST_MESSAGE_SOURCE,
+      version: BRIDGE_VERSION,
+      type: "hostevent",
+      id: event.id,
+      kind: event.kind,
+      tsMs: event.tsMs,
+      connectionId: event.connectionId,
+      database: event.database,
+      payload: event.payload,
+    });
+  }
+
+  /**
+   * Forward an explicit drop notice from the host observation bus.
+   *
+   * Gaps are stream-level: the drop happens before the per-category filter, so
+   * any plugin that declared a `host.observe:*` permission receives them,
+   * regardless of which categories it subscribed to. Consumers must count
+   * drops from this signal, never from `id` gaps.
+   */
+  forwardObservationGap(gap: PluginHostObservationGap): void {
+    if (!declaresAnyObservationPermission(this.plugin.manifest.permissions)) return;
+    this.post({
+      source: HOST_MESSAGE_SOURCE,
+      version: BRIDGE_VERSION,
+      type: "hosteventgap",
+      skipped: gap.skipped,
+    });
+  }
+
   /** Tell the plugin whether an OS-level file drag is currently over its workbench. */
   forwardDragState(active: boolean, position?: PluginDragPosition): void {
     this.post({
@@ -657,6 +748,10 @@ export class PluginHostBridge {
       if (request.method === "host.copyImage" && isRecord(request.params)) {
         const { dataBase64: _image, ...metadata } = request.params;
         enforcePayloadLimit(metadata);
+      } else if (request.method === "host.folderWriteBinary") {
+        // A folder binary request carries up to 8 MiB of base64, above the
+        // generic request cap but bounded by the same write-path ceiling.
+        enforcePayloadLimit(request.params, MAX_BRIDGE_BINARY_BYTES + 64 * 1024);
       } else enforcePayloadLimit(request.params);
       const result = await this.dispatch(request.method, request.params, request.data);
       this.respond(target, request.id, { result: result ?? null });
@@ -1035,6 +1130,64 @@ export class PluginHostBridge {
       await this.api.closeFileHandle(this.plugin.manifest.id, requireHandleId(input.handleId));
       return null;
     }
+    if (method === "host.pickFolder") {
+      if (!this.api.pickFolder) throw new Error("Host folder picking is unavailable");
+      const input = params && typeof params === "object" ? (params as Record<string, unknown>) : {};
+      const defaultRef = typeof input.defaultRef === "string" && input.defaultRef ? input.defaultRef : undefined;
+      return this.api.pickFolder(this.plugin.manifest.id, { readOnly: input.readOnly === true, defaultRef });
+    }
+    if (method === "host.folderList") {
+      const input = requireRecord(params, "host.folderList params");
+      if (!this.api.folderList) throw new Error("Host folder enumeration is unavailable");
+      return this.api.folderList(this.plugin.manifest.id, requireHandleId(input.folderHandleId), {
+        subPath: typeof input.subPath === "string" ? input.subPath : undefined,
+        extensions: Array.isArray(input.extensions) ? input.extensions.map(String) : undefined,
+      });
+    }
+    if (method === "host.folderReadText") {
+      const input = requireRecord(params, "host.folderReadText params");
+      if (!this.api.folderReadText) throw new Error("Host folder reading is unavailable");
+      return this.api.folderReadText(this.plugin.manifest.id, requireHandleId(input.folderHandleId), requireString(input.relativePath));
+    }
+    if (method === "host.folderReadBinary") {
+      const input = requireRecord(params, "host.folderReadBinary params");
+      if (!this.api.folderReadBinary) throw new Error("Host folder reading is unavailable");
+      return this.api.folderReadBinary(this.plugin.manifest.id, requireHandleId(input.folderHandleId), requireString(input.relativePath));
+    }
+    if (method === "host.openFolderFile") {
+      const input = requireRecord(params, "host.openFolderFile params");
+      if (!this.api.openFolderFile) throw new Error("Host file opening is unavailable");
+      return this.api.openFolderFile(this.plugin.manifest.id, requireHandleId(input.folderHandleId), requireString(input.relativePath), input.target === "system" ? "system" : "app");
+    }
+    if (method === "host.folderWriteText") {
+      const input = requireRecord(params, "host.folderWriteText params");
+      if (!this.api.folderWriteText) throw new Error("Host folder writing is unavailable");
+      return this.api.folderWriteText(this.plugin.manifest.id, requireHandleId(input.folderHandleId), requireString(input.relativePath), requireString(input.content), { create: input.create !== false });
+    }
+    if (method === "host.folderWriteBinary") {
+      const input = requireRecord(params, "host.folderWriteBinary params");
+      if (!this.api.folderWriteBinary) throw new Error("Host folder writing is unavailable");
+      // An offset is only used for chunked writes above the bridge limit; without one the whole file is replaced atomically.
+      const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset >= 0 ? input.offset : undefined;
+      return this.api.folderWriteBinary(this.plugin.manifest.id, requireHandleId(input.folderHandleId), requireString(input.relativePath), requireBase64(input.dataBase64, MAX_BRIDGE_BINARY_BYTES), { create: input.create !== false, offset });
+    }
+    if (method === "host.closeFolderHandle") {
+      const input = requireRecord(params, "host.closeFolderHandle params");
+      if (!this.api.closeFolderHandle) throw new Error("Host folder handle is unavailable");
+      await this.api.closeFolderHandle(this.plugin.manifest.id, requireHandleId(input.folderHandleId));
+      return null;
+    }
+    if (method === "host.recentFolders") {
+      if (!this.api.recentFolders) throw new Error("Host recent folders are unavailable");
+      return this.api.recentFolders(this.plugin.manifest.id);
+    }
+    if (method === "host.openFolderRef") {
+      const input = requireRecord(params, "host.openFolderRef params");
+      if (!this.api.openFolderRef) throw new Error("Host folder reopening is unavailable");
+      // The host resolves the opaque id against this plugin's persisted grants,
+      // so a renderer cannot open an arbitrary directory by string alone.
+      return this.api.openFolderRef(this.plugin.manifest.id, requireString(input.reference));
+    }
     if (method === "host.storageGet") {
       this.requirePermission("host.storage");
       if (!this.api.storageGet) throw new Error("Host storage is unavailable");
@@ -1223,9 +1376,16 @@ export interface PluginSandboxOptions {
 export function pluginSandboxDocument(html: string, permissions?: readonly string[], theme?: PluginBridgeTheme, options?: PluginSandboxOptions): string {
   const networkOrigins = pluginNetworkOrigins(permissions);
   const connectSrc = networkOrigins.length > 0 ? `connect-src ${networkOrigins.join(" ")};` : "connect-src 'none';";
+  // `form-action` does not inherit from `default-src`, so it is pinned to 'none'
+  // explicitly: `allow-forms` restores `submit` dispatch for plugin `<form>`s
+  // (handlers call `preventDefault()`), but a navigating submission must never
+  // leave the document. Declared `host.network:` origins live in `connect-src`
+  // only (CORS-governed fetch); mirroring them into `form-action` would allow
+  // non-CORS cross-origin form POSTs and real iframe navigation.
+  const formAction = "form-action 'none';";
   const assetSource = pluginAssetCspSource(options?.baseUrl);
   const scriptSrc = options?.allowUnsafeEval ? "script-src 'unsafe-inline' 'unsafe-eval'" : "script-src 'unsafe-inline'";
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${scriptSrc} blob:${assetSource}; style-src 'unsafe-inline' blob:; img-src data: blob:${assetSource}; font-src data: blob:${assetSource}; ${connectSrc} media-src data: blob:${assetSource};">`;
+  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${scriptSrc} blob:${assetSource}; style-src 'unsafe-inline' blob:; img-src data: blob:${assetSource}; font-src data: blob:${assetSource}; ${connectSrc} ${formAction} media-src data: blob:${assetSource};">`;
   // <base> must precede relative URLs resolved from the srcdoc itself (such as
   // inlined CSS url() references), so it leads the injection.
   const base = options?.baseUrl && assetSource ? `<base href="${escapeHtmlAttribute(options.baseUrl)}">` : "";
@@ -1364,7 +1524,7 @@ export function pluginSdkSource(initialTheme?: PluginBridgeTheme): string {
     .replace(/\u2029/g, "\\u2029");
   return `(() => {
     const pending = new Map();
-    const listeners = { event: new Set(), binary: new Set(), init: new Set(), context: new Set(), filedrop: new Set(), dragstate: new Set(), close: new Set() };
+    const listeners = { event: new Set(), binary: new Set(), init: new Set(), context: new Set(), filedrop: new Set(), dragstate: new Set(), close: new Set(), hostevent: new Set(), hosteventgap: new Set() };
     let sequence = 0;
     let contributionId;
     let context;
@@ -1619,11 +1779,27 @@ export function pluginSdkSource(initialTheme?: PluginBridgeTheme): string {
         },
         finish: (handleId) => request('host.finishFileSave', { handleId }),
         cancel: (handleId) => request('host.closeFileHandle', { handleId }),
+        // Folder-handle API：desktop-only（native folder picker），
+        // mirrors the file-handle model with a session-level grant.
+        pickFolder: (options) => request('host.pickFolder', options || {}),
+        folderList: (folderHandleId, options) => request('host.folderList', { folderHandleId, ...(options || {}) }),
+        folderReadText: (folderHandleId, relativePath) => request('host.folderReadText', { folderHandleId, relativePath }),
+        folderReadBinary: (folderHandleId, relativePath) => request('host.folderReadBinary', { folderHandleId, relativePath }),
+        openFolderFile: (folderHandleId, relativePath, target) => request('host.openFolderFile', { folderHandleId, relativePath, target }),
+        folderWriteText: (folderHandleId, relativePath, content, options) => request('host.folderWriteText', { folderHandleId, relativePath, content, create: options?.create !== false }),
+        folderWriteBinary: (folderHandleId, relativePath, dataBase64, options) => request('host.folderWriteBinary', { folderHandleId, relativePath, dataBase64, create: options?.create !== false, offset: options?.offset }),
+        closeFolderHandle: (folderHandleId) => request('host.closeFolderHandle', { folderHandleId }),
+        // Persisted recent grants (opaque ids): lets plugins pre-target the native picker.
+        recentFolders: () => request('host.recentFolders'),
+        // Dialog-free reopen of a previously granted folder by opaque id.
+        openFolderRef: (reference) => request('host.openFolderRef', { reference }),
         onDragState: (listener) => { listeners.dragstate.add(listener); return () => listeners.dragstate.delete(listener); },
         onDrop: (listener) => { listeners.filedrop.add(listener); return () => listeners.filedrop.delete(listener); },
       }),
       onEvent: (listener) => { listeners.event.add(listener); return () => listeners.event.delete(listener); },
       onBinary: (listener) => { listeners.binary.add(listener); return () => listeners.binary.delete(listener); },
+      onHostEvent: (listener) => { listeners.hostevent.add(listener); return () => listeners.hostevent.delete(listener); },
+      onHostGap: (listener) => { listeners.hosteventgap.add(listener); return () => listeners.hosteventgap.delete(listener); },
       onContext: (listener) => { listeners.context.add(listener); return () => listeners.context.delete(listener); },
       onInit: (listener) => { listeners.init.add(listener); if (context !== undefined) listener(context); return () => listeners.init.delete(listener); },
       // §8.3 workbench/close handshake: the host sends workbench/close before
@@ -1674,6 +1850,21 @@ export function pluginSdkSource(initialTheme?: PluginBridgeTheme): string {
         const payload = { channel: message.channel, data: message.data ? new Uint8Array(message.data) : new Uint8Array(0) };
         listeners.binary.forEach((listener) => listener(payload));
         document.dispatchEvent(new CustomEvent('dbx-plugin-binary', { detail: payload }));
+      } else if (message.type === 'hostevent') {
+        const observation = {
+          id: typeof message.id === 'number' ? message.id : 0,
+          kind: typeof message.kind === 'string' ? message.kind : '',
+          tsMs: typeof message.tsMs === 'number' ? message.tsMs : Date.now(),
+          connectionId: typeof message.connectionId === 'string' ? message.connectionId : undefined,
+          database: typeof message.database === 'string' ? message.database : undefined,
+          payload: message.payload,
+        };
+        listeners.hostevent.forEach((listener) => listener(observation));
+        document.dispatchEvent(new CustomEvent('dbx-plugin-host-event', { detail: observation }));
+      } else if (message.type === 'hosteventgap') {
+        const gap = { skipped: typeof message.skipped === 'number' ? message.skipped : 0 };
+        listeners.hosteventgap.forEach((listener) => listener(gap));
+        document.dispatchEvent(new CustomEvent('dbx-plugin-host-gap', { detail: gap }));
       } else if (message.type === 'filedrop') {
         const files = Array.isArray(message.files) ? message.files : [];
         const position = (message.position && typeof message.position.x === 'number' && typeof message.position.y === 'number')
@@ -1886,6 +2077,11 @@ function requireHandleId(value: unknown): string {
   return value;
 }
 
+function requireString(value: unknown, label = "string"): string {
+  if (typeof value !== "string") throw new Error(`${label} must be a string`);
+  return value;
+}
+
 function requirePluginAiRecommendationUpdate(value: unknown): PluginAiRecommendationUpdate {
   const input = requireRecord(value, "AI recommendation update");
   if (!isRecord(input.context)) throw new Error("AI recommendation context must be an object");
@@ -1921,8 +2117,12 @@ function requireChunkLength(value: unknown): number {
 
 /** A `host.storage` key: bounded, non-empty, no control characters. */
 function requireStorageKey(value: unknown): string {
-  if (typeof value !== "string" || !value || value.length > MAX_PLUGIN_STORAGE_KEY_CHARS || /[\u0000-\u001f]/.test(value)) {
+  if (typeof value !== "string" || !value || value.length > MAX_PLUGIN_STORAGE_KEY_CHARS) {
     throw new Error("storage key is invalid");
+  }
+  // Code-point scan instead of a control-character regex, which linters flag.
+  for (const char of value) {
+    if ((char.codePointAt(0) ?? 0) < 0x20) throw new Error("storage key is invalid");
   }
   return value;
 }
@@ -1949,8 +2149,8 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function requireBase64(value: unknown): string {
-  if (typeof value !== "string" || value.length > MAX_BRIDGE_PAYLOAD_BYTES * 2 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) throw new Error("Binary payload must be base64");
+function requireBase64(value: unknown, maxChars = MAX_BRIDGE_PAYLOAD_BYTES * 2): string {
+  if (typeof value !== "string" || value.length > maxChars || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) throw new Error("Binary payload must be base64");
   return value;
 }
 
@@ -1963,10 +2163,10 @@ function requireSafeAssetPath(value: unknown): string {
   return value;
 }
 
-function enforcePayloadLimit(value: unknown): void {
+function enforcePayloadLimit(value: unknown, maxBytes = MAX_BRIDGE_PAYLOAD_BYTES): void {
   if (value === undefined) return;
   const bytes = new TextEncoder().encode(JSON.stringify(value)).byteLength;
-  if (bytes > MAX_BRIDGE_PAYLOAD_BYTES) throw new Error("Plugin bridge request is too large");
+  if (bytes > maxBytes) throw new Error("Plugin bridge request is too large");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
