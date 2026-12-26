@@ -1,0 +1,62 @@
+name: Windows portable (arm64 + x64)
+
+# Temporary build used to hand a portable Windows executable to a tester.
+# It deliberately runs only for this branch and never touches the PR.
+
+on:
+  push:
+    branches: [ci/win-portable]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-pc-windows-msvc, x86_64-pc-windows-msvc]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Windows executable
+        env:
+          CXXFLAGS: /std:c++17 /EHsc
+        run: pnpm tauri build --target ${{ matrix.target }} --no-bundle --ci
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $arch = if ("${{ matrix.target }}".StartsWith("aarch64")) { "arm64" } else { "x64" }
+          $portableDir = "portable\DBX-portable-$arch"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\dbx.exe" (Join-Path $portableDir "DBX.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $portableDir "LICENSE") -Force
+          Copy-Item "NOTICE" (Join-Path $portableDir "NOTICE") -Force
+          Copy-Item "README.md" (Join-Path $portableDir "README.md") -Force
+          Set-Content -Path (Join-Path $portableDir "portable.dbx") -Value "" -NoNewline
+          Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath "DBX-portable-$arch.zip" -Force
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: DBX-portable-${{ matrix.target }}
+          path: DBX-portable-*.zip
+          if-no-files-found: error
