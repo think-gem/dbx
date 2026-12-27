@@ -1,0 +1,42 @@
+# Disposable workflow: runs the plugin folder unit tests on Windows so the
+# handle-anchored write path is exercised on the platform it was written for.
+# Only exists on throwaway CI branches, never on the pull request.
+name: Windows Folder Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Same 8 MiB stack the release binaries use.
+      RUSTFLAGS: -C link-arg=/STACK:8388608
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install dependencies
+        run: pnpm install
+
+      # `generate_context!` needs the frontend output directory to exist.
+      - name: Build frontend
+        run: pnpm build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Run plugin folder tests
+        run: cargo test -p dbx --lib plugin_file::folder -- --nocapture
