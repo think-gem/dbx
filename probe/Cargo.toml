@@ -1,0 +1,17 @@
+[package]
+name = "descriptor-path-probe"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone: not part of the dbx workspace.
+[workspace]
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+] }

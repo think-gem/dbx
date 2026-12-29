@@ -1,0 +1,24 @@
+# Disposable workflow: verifies, on Windows, the descriptor-path hand-off that
+# `folder.rs` performs. The dbx test binary cannot start on a stock runner
+# (STATUS_ENTRYPOINT_NOT_FOUND from an unrelated DLL), so this runs a probe crate
+# that links only `windows-sys` and repeats the same calls.
+name: Windows Descriptor Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Run the descriptor path probe
+        run: cargo run --manifest-path probe/Cargo.toml
