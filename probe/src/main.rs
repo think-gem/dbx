@@ -123,8 +123,10 @@ fn main() {
     println!("normalized   : {}", normalize(&handed_off).display());
 
     assert_eq!(normalize(&handed_off), normalize(&expected), "normalized paths must match");
+    // Compare normalized forms: `temp_dir()` may hand back a short (8.3) name
+    // while the descriptor path is the long form for the same entry.
     assert!(
-        handed_off.to_string_lossy().to_lowercase().starts_with(&dir.to_string_lossy().to_lowercase()),
+        normalize(&handed_off).starts_with(normalize(&dir)),
         "the descriptor path must stay inside the grant"
     );
 
