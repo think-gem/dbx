@@ -1,0 +1,33 @@
+# Disposable workflow: runs the plugin folder tests on Windows so the anchored
+# descriptor path comparison is verified on the platform whose verbatim paths
+# differ. Only exists on throwaway CI branches.
+name: Windows Folder Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  folder-tests:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Build the dbx test binary
+        run: cargo test -p dbx --lib --no-run
+
+      - name: Put the WebView2 loader next to the test binary
+        shell: pwsh
+        run: |
+          if (Test-Path target\debug\WebView2Loader.dll) {
+            Copy-Item target\debug\WebView2Loader.dll target\debug\deps\ -Force
+          }
+
+      - name: Run the plugin folder tests
+        run: cargo test -p dbx --lib plugin_file::folder -- --nocapture
